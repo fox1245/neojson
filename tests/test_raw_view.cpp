@@ -83,7 +83,7 @@ TEST(RawViewTest, BomAndDepthAndSyntax) {
     EXPECT_EQ(raw_doc::parse("{} {}").code, raw_parse_code::syntax);
     EXPECT_EQ(raw_doc::parse("[1,]").code, raw_parse_code::syntax);
     EXPECT_EQ(raw_doc::parse("{\"x\":\"\xC0\xAF\"}").code, raw_parse_code::syntax);
-    EXPECT_EQ(raw_doc::parse(R"("\ud800")").code, raw_parse_code::syntax);
+    EXPECT_EQ(raw_doc::parse("\"\\ud800\"").code, raw_parse_code::syntax);
 
     const std::string bom = "\xEF\xBB\xBF{\"a\":1}";
     raw_parse_options strict;
