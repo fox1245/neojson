@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(neojson
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "An nlohmann-compatible C++17 JSON library with native AVX2/NEON SIMD parsers and a lazy COW DOM"
     HOMEPAGE_URL "https://github.com/fox1245/neojson"
     LANGUAGES C CXX)

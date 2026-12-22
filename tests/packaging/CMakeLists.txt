@@ -29,7 +29,7 @@ if(NEOJSON_CONSUMER_USE_SUBDIRECTORY)
         message(FATAL_ERROR "Expected neojson target type ${_expected_neojson_type}, got ${_neojson_type}")
     endif()
 else()
-    find_package(neojson 0.1 CONFIG REQUIRED)
+    find_package(neojson 0.2 CONFIG REQUIRED)
 endif()
 
 add_executable(consumer consumer.cpp)

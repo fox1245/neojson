@@ -64,7 +64,7 @@ jobs:
           fi
           PC_DIR="$(dirname "$(find "${{ github.workspace }}/build-pkg-install" -name neojson.pc -print -quit)")"
           test -n "$PC_DIR"
-          PKG_CONFIG_PATH="$PC_DIR" pkg-config --exact-version=0.1.0 --cflags --libs neojson
+          PKG_CONFIG_PATH="$PC_DIR" pkg-config --exact-version=0.2.0 --cflags --libs neojson
           $CXX -std=c++17 tests/packaging/consumer.cpp $(PKG_CONFIG_PATH="$PC_DIR" pkg-config --cflags --libs neojson) -o build-consumer/consumer_pc
           ./build-consumer/consumer_pc
       - name: Smoke test add_subdirectory consumer (BUILD_SHARED_LIBS=ON)
