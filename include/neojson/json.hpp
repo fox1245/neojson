@@ -3,8 +3,8 @@
 
 #define NEOJSON_VERSION_MAJOR 0
 #define NEOJSON_VERSION_MINOR 2
-#define NEOJSON_VERSION_PATCH 0
-#define NEOJSON_VERSION_STRING "0.2.0"
+#define NEOJSON_VERSION_PATCH 1
+#define NEOJSON_VERSION_STRING "0.2.1"
 
 #include <algorithm>
 #include <array>

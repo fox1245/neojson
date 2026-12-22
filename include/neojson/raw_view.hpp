@@ -63,6 +63,59 @@ inline const unsigned char* next_node(const unsigned char* n) noexcept {
     return n + node_size;
 }
 
+// Precondition: obj points to an object node with 2 <= len <= 16.
+inline bool check_small_object_unique(const unsigned char* obj, const std::size_t len) noexcept {
+    const unsigned char* k = obj + node_size;
+    if (len == 2u) {
+        const std::size_t l0 = static_cast<std::size_t>(load_tag(k) >> tag_bits);
+        const char* s0 = load_uni<const char*>(k);
+        const unsigned char* k1 = next_node(k + node_size);
+        const std::size_t l1 = static_cast<std::size_t>(load_tag(k1) >> tag_bits);
+        if (l0 != l1) {
+            return true;
+        }
+        if (l0 == 0u) {
+            return false;
+        }
+        const char* s1 = load_uni<const char*>(k1);
+        if (s0[0] != s1[0] || s0[l0 - 1u] != s1[l0 - 1u]) {
+            return true;
+        }
+        return l0 > 2u && std::memcmp(s0 + 1u, s1 + 1u, l0 - 2u) != 0;
+    }
+    std::uint64_t bloom = 0u;
+    std::uint64_t sigs[16];
+    std::size_t lens[16];
+    const char* ptrs[16];
+    for (std::size_t i = 0u; i < len; ++i) {
+        const std::size_t klen = static_cast<std::size_t>(load_tag(k) >> tag_bits);
+        const char* kstr = load_uni<const char*>(k);
+        const std::uint64_t fl =
+            klen != 0u
+                ? ((static_cast<std::uint64_t>(static_cast<unsigned char>(kstr[0])) << 8u) |
+                   static_cast<unsigned char>(kstr[klen - 1u]))
+                : 0u;
+        const std::uint64_t sig = (static_cast<std::uint64_t>(klen) << 16u) | fl;
+        const std::uint64_t bit = std::uint64_t{1} << ((sig * 0x9E3779B97F4A7C15ULL) >> 58u);
+        if ((bloom & bit) != 0u) {
+            for (std::size_t j = 0u; j < i; ++j) {
+                if (sigs[j] == sig && lens[j] == klen &&
+                    (klen <= 2u || std::memcmp(ptrs[j] + 1u, kstr + 1u, klen - 2u) == 0)) {
+                    return false;
+                }
+            }
+        }
+        bloom |= bit;
+        sigs[i] = sig;
+        lens[i] = klen;
+        ptrs[i] = kstr;
+        if (i + 1u < len) {
+            k = next_node(k + node_size);
+        }
+    }
+    return true;
+}
+
 }  // namespace raw_tag
 }  // namespace detail
 
@@ -236,7 +289,21 @@ public:
     public:
         obj_iter() noexcept = default;
         bool has_next() const noexcept { return rem_ != 0u; }
+        raw_member peek() const noexcept;
+        void advance() noexcept {
+            if (rem_ != 0u) {
+                const unsigned char* v = cur_ + detail::raw_tag::node_size;
+                cur_ = (--rem_ != 0u) ? detail::raw_tag::next_node(v) : nullptr;
+            }
+        }
         raw_member next() noexcept;
+        const void* raw_cursor() const noexcept { return cur_; }
+        std::size_t remaining() const noexcept { return rem_; }
+        static obj_iter from_raw(const void* cur, std::size_t rem) noexcept {
+            return (cur != nullptr && rem != 0u)
+                       ? obj_iter(static_cast<const unsigned char*>(cur), rem)
+                       : obj_iter{};
+        }
         bool operator==(const obj_iter& other) const noexcept {
             return cur_ == other.cur_ && rem_ == other.rem_;
         }
@@ -253,10 +320,24 @@ public:
     public:
         arr_iter() noexcept = default;
         bool has_next() const noexcept { return rem_ != 0u; }
+        raw_view peek() const noexcept { return raw_view(cur_); }
+        void advance() noexcept {
+            if (rem_ != 0u) {
+                const unsigned char* v = cur_;
+                cur_ = (--rem_ != 0u) ? detail::raw_tag::next_node(v) : nullptr;
+            }
+        }
         raw_view next() noexcept {
-            const unsigned char* v = cur_;
-            cur_ = (--rem_ != 0u) ? detail::raw_tag::next_node(v) : nullptr;
-            return raw_view(v);
+            const raw_view out = peek();
+            advance();
+            return out;
+        }
+        const void* raw_cursor() const noexcept { return cur_; }
+        std::size_t remaining() const noexcept { return rem_; }
+        static arr_iter from_raw(const void* cur, std::size_t rem) noexcept {
+            return (cur != nullptr && rem != 0u)
+                       ? arr_iter(static_cast<const unsigned char*>(cur), rem)
+                       : arr_iter{};
         }
         bool operator==(const arr_iter& other) const noexcept {
             return cur_ == other.cur_ && rem_ == other.rem_;
@@ -303,6 +384,35 @@ public:
 
     std::string dump() const;
     bool has_duplicate_keys() const;
+    bool has_duplicate_keys_fast() const {
+        if (ptr_ == nullptr || !detail::raw_tag::is_container(ptr_)) {
+            return false;
+        }
+        const unsigned char* cur = ptr_;
+        const unsigned char* const end = cur + detail::raw_tag::load_uni<std::size_t>(cur);
+        while (cur < end) {
+            const std::uint64_t t = detail::raw_tag::load_tag(cur);
+            if ((static_cast<std::uint8_t>(t) & detail::raw_tag::type_mask) ==
+                detail::raw_tag::type_obj) {
+                const std::size_t n = static_cast<std::size_t>(t >> detail::raw_tag::tag_bits);
+                if (n > 1u) {
+                    if (n <= 16u) {
+                        if (!detail::raw_tag::check_small_object_unique(cur, n)) {
+                            return true;
+                        }
+                    } else {
+                        if (raw_view(cur).has_duplicate_keys()) {
+                            return true;
+                        }
+                        cur = detail::raw_tag::next_node(cur);
+                        continue;
+                    }
+                }
+            }
+            cur += detail::raw_tag::node_size;
+        }
+        return false;
+    }
 
 private:
     explicit raw_view(const unsigned char* p) noexcept : ptr_(p) {}
@@ -317,14 +427,22 @@ struct raw_member {
     raw_view value;
 };
 
-inline raw_member raw_view::obj_iter::next() noexcept {
+inline raw_member raw_view::obj_iter::peek() const noexcept {
+    if (cur_ == nullptr) {
+        return {{}, raw_view{}};
+    }
     const unsigned char* k = cur_;
-    const unsigned char* v = k + detail::raw_tag::node_size;
-    cur_ = (--rem_ != 0u) ? detail::raw_tag::next_node(v) : nullptr;
     const std::size_t klen =
         static_cast<std::size_t>(detail::raw_tag::load_tag(k) >> detail::raw_tag::tag_bits);
     const char* kstr = detail::raw_tag::load_uni<const char*>(k);
-    return {{kstr, klen}, raw_view(v)};
+    return {kstr != nullptr ? std::string_view(kstr, klen) : std::string_view{},
+            raw_view(k + detail::raw_tag::node_size)};
+}
+
+inline raw_member raw_view::obj_iter::next() noexcept {
+    const raw_member m = peek();
+    advance();
+    return m;
 }
 
 enum class raw_parse_code : std::uint8_t {
@@ -365,9 +483,9 @@ public:
                                   const raw_parse_options& options = {}) noexcept;
 
     bool valid() const noexcept { return doc_ != nullptr; }
-    raw_view root() const noexcept { return root_from_handle(doc_); }
+    raw_view root() const noexcept { return fast_root_from_handle(doc_); }
     std::size_t val_count() const noexcept;
-    bool has_duplicate_keys() const { return root().has_duplicate_keys(); }
+    bool has_duplicate_keys() const { return root().has_duplicate_keys_fast(); }
     std::size_t retained_bytes() const noexcept { return retained_bytes_from_handle(doc_); }
 
     // Conservative upper bound on retained_bytes() for parses using
@@ -384,6 +502,14 @@ public:
         raw_doc d;
         d.doc_ = handle;
         return d;
+    }
+    static raw_view fast_root_from_handle(const void* handle) noexcept {
+        if (handle == nullptr) {
+            return {};
+        }
+        const unsigned char* r = nullptr;
+        std::memcpy(&r, handle, sizeof(r));
+        return raw_view(r);
     }
     static raw_view root_from_handle(const void* handle) noexcept;
     static std::size_t retained_bytes_from_handle(const void* handle) noexcept;
