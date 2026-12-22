@@ -4,6 +4,14 @@ All notable compatibility and behavioral changes in `neojson` are documented in 
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-22
+
+### Added
+- Public cursor helpers on `raw_view::obj_iter` and `raw_view::arr_iter` (`peek()`, `advance()`, `raw_cursor()`, `remaining()`, `from_raw()`), inline `raw_doc::fast_root_from_handle()`, and inline `raw_view::has_duplicate_keys_fast()` with a 64-bit Bloom pre-filter for small objects (`<= 16` keys), keeping `raw_doc::root_from_handle()` and `raw_view::has_duplicate_keys()` exported for `0.2.0` ABI compatibility.
+
+### Changed
+- Added a zero-TLS, zero-atomic `plain` allocator path for `< 512 B` `raw_doc::parse()` payloads (`kRawPlainAllocCutoff = 512`), added `< 256 B` early exits in `large_malloc_impl()`/`large_free()`, checked `input.size() >= kMinLen` before `has_avx2()`, and devirtualized `raw_doc::destroy_handle()` for internal allocators.
+
 ## [0.2.0] - 2026-12-22
 
 ### Added

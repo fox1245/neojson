@@ -1022,7 +1022,7 @@ void* large_malloc_impl(const std::size_t size, const LargeAllocMode mode) noexc
         return nullptr;
     }
     const std::size_t req = (size == 0u) ? 1u : size;
-    if (!t_large_dead && t_large_cache.count > 0u && req >= kLargeCacheMinBytes) {
+    if (req >= kLargeCacheMinBytes && !t_large_dead && t_large_cache.count > 0u) {
         ThreadLargeCache& cache = t_large_cache;
         std::size_t best_idx = kLargeCacheMaxSlots;
         std::size_t best_cap = 0u;
@@ -1073,10 +1073,17 @@ void large_free(void* /*ctx*/, void* ptr) noexcept {
     auto* hdr = reinterpret_cast<LargeBufHeader*>(
         static_cast<char*>(ptr) - sizeof(LargeBufHeader));
     const std::size_t cap = hdr->cap;
+    if (cap < kLargeCacheMinBytes) {
+#if defined(NEOJSON_HAS_ASAN)
+        ASAN_UNPOISON_MEMORY_REGION(hdr, sizeof(LargeBufHeader) + cap);
+#endif
+        std::free(hdr);
+        return;
+    }
     const std::size_t max_entry = g_large_cache_max_entry_bytes.load(std::memory_order_relaxed);
     const std::size_t max_total = g_large_cache_max_total_bytes.load(std::memory_order_relaxed);
     const std::size_t eff_entry = (max_entry < max_total) ? max_entry : max_total;
-    if (!t_large_dead && cap >= kLargeCacheMinBytes && cap <= eff_entry) {
+    if (!t_large_dead && cap <= eff_entry) {
         t_large_guard.armed = true;
         ThreadLargeCache& cache = t_large_cache;
         while (cache.count > 0u &&
@@ -1193,6 +1200,62 @@ const yyjson_alc& yyjson_parse_alc() noexcept {
 
 const yyjson_alc& yyjson_parse_alc_tight() noexcept {
     static const yyjson_alc alc{&large_malloc_tight, &large_realloc_tight, &large_free, nullptr};
+    return alc;
+}
+
+void* plain_malloc(void* /*ctx*/, const std::size_t size) noexcept {
+    if (size > (std::numeric_limits<std::size_t>::max)() - sizeof(LargeBufHeader)) {
+        return nullptr;
+    }
+    const std::size_t req = (size == 0u) ? 1u : size;
+    void* raw = std::malloc(sizeof(LargeBufHeader) + req);
+    if (raw == nullptr) {
+        return nullptr;
+    }
+    auto* hdr = static_cast<LargeBufHeader*>(raw);
+    hdr->cap = req;
+    hdr->pad = 0u;
+    return static_cast<char*>(raw) + sizeof(LargeBufHeader);
+}
+
+void plain_free(void* /*ctx*/, void* ptr) noexcept {
+    if (ptr == nullptr) {
+        return;
+    }
+    auto* hdr = reinterpret_cast<LargeBufHeader*>(
+        static_cast<char*>(ptr) - sizeof(LargeBufHeader));
+    std::free(hdr);
+}
+
+void* plain_realloc(void* /*ctx*/, void* ptr, const std::size_t /*old_size*/,
+                    const std::size_t new_size) noexcept {
+    if (ptr == nullptr) {
+        return plain_malloc(nullptr, new_size);
+    }
+    if (new_size == 0u) {
+        plain_free(nullptr, ptr);
+        return nullptr;
+    }
+    if (new_size <= large_buf_cap(ptr)) {
+        return ptr;
+    }
+    if (new_size > (std::numeric_limits<std::size_t>::max)() - sizeof(LargeBufHeader)) {
+        return nullptr;
+    }
+    auto* hdr = reinterpret_cast<LargeBufHeader*>(
+        static_cast<char*>(ptr) - sizeof(LargeBufHeader));
+    void* raw = std::realloc(hdr, sizeof(LargeBufHeader) + new_size);
+    if (raw == nullptr) {
+        return nullptr;
+    }
+    auto* nhdr = static_cast<LargeBufHeader*>(raw);
+    nhdr->cap = new_size;
+    nhdr->pad = 0u;
+    return static_cast<char*>(raw) + sizeof(LargeBufHeader);
+}
+
+const yyjson_alc& yyjson_parse_alc_plain() noexcept {
+    static const yyjson_alc alc{&plain_malloc, &plain_realloc, &plain_free, nullptr};
     return alc;
 }
 
@@ -14475,8 +14538,8 @@ inline yyjson_doc* try_parse_native_simd_doc(const std::string_view s,
                                              const std::size_t max_depth,
                                              const bool tight_alloc = false) {
 #if NEOJSON_NATIVE_PARSER && NEOJSON_X86_SIMD
-    if (NEOJSON_LIKELY(has_avx2() && s.size() >= Avx2ParserOps::kMinLen && max_depth > 0u &&
-                       static_cast<unsigned char>(s[0]) != 0xEFu)) {
+    if (NEOJSON_LIKELY(s.size() >= Avx2ParserOps::kMinLen && max_depth > 0u &&
+                       static_cast<unsigned char>(s[0]) != 0xEFu && has_avx2())) {
         ParseRunCtx ctx{};
         ctx.tight_alloc = tight_alloc;
         return parse_native_simd_impl<Avx2ParserOps>(s.data(), s.size(), max_depth, &ctx);
@@ -14769,6 +14832,8 @@ void trim_thread_caches() noexcept {
 
 namespace neojson {
 
+static_assert(offsetof(yyjson_doc, root) == 0u, "yyjson_doc::root must be at offset 0");
+static_assert(sizeof(yyjson_doc::root) == sizeof(void*), "yyjson_doc::root must be pointer-sized");
 static_assert(detail::raw_tag::node_size == sizeof(yyjson_val), "raw node size mismatch");
 static_assert(detail::raw_tag::tag_offset == offsetof(yyjson_val, tag), "raw tag offset mismatch");
 static_assert(detail::raw_tag::uni_offset == offsetof(yyjson_val, uni), "raw uni offset mismatch");
@@ -14801,6 +14866,8 @@ inline std::size_t raw_saturating_mul(const std::size_t a, const std::size_t b) 
 inline std::size_t raw_tight_cap_bound(const std::size_t req) noexcept {
     return raw_saturating_add(req, req >> 1u);
 }
+
+inline constexpr std::size_t kRawPlainAllocCutoff = 512u;
 
 inline std::size_t raw_simd_min_len() noexcept {
 #if NEOJSON_NATIVE_PARSER && NEOJSON_X86_SIMD
@@ -14893,23 +14960,11 @@ bool raw_check_object_unique(yyjson_val* obj) {
     if (len <= 1u) {
         return true;
     }
-    yyjson_obj_iter iter = yyjson_obj_iter_with(obj);
     if (len <= 16u) {
-        std::string_view seen[16];
-        std::size_t count = 0u;
-        while (yyjson_val* key = yyjson_obj_iter_next(&iter)) {
-            const char* kptr = unsafe_yyjson_get_str(key);
-            const std::size_t klen = unsafe_yyjson_get_len(key);
-            for (std::size_t i = 0u; i < count; ++i) {
-                if (seen[i].size() == klen &&
-                    (klen == 0u || std::memcmp(seen[i].data(), kptr, klen) == 0)) {
-                    return false;
-                }
-            }
-            seen[count++] = {kptr, klen};
-        }
-        return true;
+        return detail::raw_tag::check_small_object_unique(
+            reinterpret_cast<const unsigned char*>(obj), len);
     }
+    yyjson_obj_iter iter = yyjson_obj_iter_with(obj);
     std::unordered_set<std::string_view> keys;
     keys.reserve(len);
     while (yyjson_val* key = yyjson_obj_iter_next(&iter)) {
@@ -15059,17 +15114,23 @@ raw_parse_result raw_doc::parse(std::string_view input,
         res.code = raw_parse_code::syntax;
         return res;
     }
-    yyjson_doc* d = detail::try_parse_native_simd_doc(
-        input, options.max_depth, options.strict_memory_bound);
-    if (d != nullptr) {
-        res.doc = raw_doc::adopt_handle(d);
-        res.code = raw_parse_code::ok;
-        res.used_native_simd = true;
-        return res;
+    yyjson_doc* d = nullptr;
+    if (input.size() >= raw_simd_min_len()) {
+        d = detail::try_parse_native_simd_doc(
+            input, options.max_depth, options.strict_memory_bound);
+        if (d != nullptr) {
+            res.doc = raw_doc::adopt_handle(d);
+            res.code = raw_parse_code::ok;
+            res.used_native_simd = true;
+            return res;
+        }
     }
     const yyjson_read_flag flg = options.reject_bom ? YYJSON_READ_NOFLAG : YYJSON_READ_ALLOW_BOM;
     const yyjson_alc& alc =
-        options.strict_memory_bound ? detail::yyjson_parse_alc_tight() : detail::yyjson_parse_alc();
+        (input.size() < kRawPlainAllocCutoff)
+            ? detail::yyjson_parse_alc_plain()
+            : (options.strict_memory_bound ? detail::yyjson_parse_alc_tight()
+                                           : detail::yyjson_parse_alc());
     yyjson_read_err err{};
     d = yyjson_read_opts_max_depth(
         const_cast<char*>(input.data()), input.size(), flg, &alc, options.max_depth, &err);
@@ -15111,7 +15172,7 @@ std::size_t raw_doc::retained_bytes_from_handle(const void* handle) noexcept {
         return 0u;
     }
     const auto* doc = static_cast<const yyjson_doc*>(handle);
-    if (doc->alc.free != detail::large_free) {
+    if (doc->alc.free != detail::large_free && doc->alc.free != detail::plain_free) {
         return (std::numeric_limits<std::size_t>::max)();
     }
     const std::size_t hdr_size = sizeof(detail::LargeBufHeader);
@@ -15124,9 +15185,25 @@ std::size_t raw_doc::retained_bytes_from_handle(const void* handle) noexcept {
 }
 
 void raw_doc::destroy_handle(void* handle) noexcept {
-    if (handle != nullptr) {
-        yyjson_doc_free(static_cast<yyjson_doc*>(handle));
+    if (handle == nullptr) {
+        return;
     }
+    auto* doc = static_cast<yyjson_doc*>(handle);
+    if (doc->alc.free == detail::plain_free) {
+        if (doc->str_pool != nullptr) {
+            detail::plain_free(nullptr, doc->str_pool);
+        }
+        detail::plain_free(nullptr, doc);
+        return;
+    }
+    if (doc->alc.free == detail::large_free) {
+        if (doc->str_pool != nullptr) {
+            detail::large_free(nullptr, doc->str_pool);
+        }
+        detail::large_free(nullptr, doc);
+        return;
+    }
+    yyjson_doc_free(doc);
 }
 
 std::size_t raw_doc::retained_size_bound(const std::size_t source_bytes) noexcept {

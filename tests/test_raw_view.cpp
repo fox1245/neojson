@@ -5,6 +5,7 @@
 #include <limits>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -238,6 +239,213 @@ TEST(RawViewTest, HybridDispatchThreshold) {
         EXPECT_EQ(r_large.doc.root().get("choices").at(0).get("message").get("content").as_string().size(), 1200u);
     }
 #endif
+}
+
+TEST(RawViewTest, PublicCursorHelpersAndFastRoot) {
+    // Null handle and empty iterator safety.
+    EXPECT_FALSE(raw_doc::fast_root_from_handle(nullptr).valid());
+    EXPECT_FALSE(raw_doc::root_from_handle(nullptr).valid());
+    raw_view::obj_iter empty_obj_it = raw_view::obj_iter::from_raw(nullptr, 5u);
+    EXPECT_FALSE(empty_obj_it.has_next());
+    EXPECT_FALSE(empty_obj_it.peek().value.valid());
+    empty_obj_it.advance();
+    EXPECT_EQ(empty_obj_it.remaining(), 0u);
+    EXPECT_EQ(empty_obj_it.raw_cursor(), nullptr);
+
+    raw_view::arr_iter empty_arr_it = raw_view::arr_iter::from_raw(nullptr, 3u);
+    EXPECT_FALSE(empty_arr_it.has_next());
+    EXPECT_FALSE(empty_arr_it.peek().valid());
+    empty_arr_it.advance();
+    EXPECT_EQ(empty_arr_it.remaining(), 0u);
+    EXPECT_EQ(empty_arr_it.raw_cursor(), nullptr);
+
+    // Small (< 512 B) and large (>= 512 B) fast_root vs root_from_handle parity + cursor roundtrip.
+    const std::string small_src = R"({"nested":{"a":1},"arr":[10,{"b":20},30],"tail":true})";
+    const std::string large_src = R"({"pad":")" + std::string(700, 'q') + R"(","arr":[1,2,3],"end":9})";
+    for (const std::string& src : {small_src, large_src}) {
+        auto res = raw_doc::parse(src);
+        ASSERT_TRUE(res);
+        void* h = res.doc.release_handle();
+        EXPECT_EQ(raw_doc::fast_root_from_handle(h).raw_ptr(), raw_doc::root_from_handle(h).raw_ptr());
+        res.doc = raw_doc::adopt_handle(h);
+    }
+
+    auto res = raw_doc::parse(small_src);
+    ASSERT_TRUE(res);
+    raw_view root = res.doc.root();
+    auto oit = root.members();
+    EXPECT_EQ(oit.remaining(), 3u);
+    auto oit_zero = raw_view::obj_iter::from_raw(oit.raw_cursor(), 0u);
+    EXPECT_FALSE(oit_zero.has_next());
+    EXPECT_EQ(oit_zero.raw_cursor(), nullptr);
+
+    std::string keys;
+    raw_view::obj_iter cur_obj = raw_view::obj_iter::from_raw(oit.raw_cursor(), oit.remaining());
+    while (cur_obj.has_next()) {
+        const auto m1 = cur_obj.peek();
+        const auto m2 = cur_obj.peek();
+        EXPECT_EQ(m1.key, m2.key);
+        EXPECT_EQ(m1.value.raw_ptr(), m2.value.raw_ptr());
+        keys += m1.key;
+        cur_obj.advance();
+        cur_obj = raw_view::obj_iter::from_raw(cur_obj.raw_cursor(), cur_obj.remaining());
+    }
+    EXPECT_EQ(keys, "nestedarrtail");
+    EXPECT_EQ(cur_obj.remaining(), 0u);
+    EXPECT_EQ(cur_obj.raw_cursor(), nullptr);
+
+    raw_view arr = root.get("arr");
+    auto ait = arr.elements();
+    EXPECT_EQ(ait.remaining(), 3u);
+    auto ait_zero = raw_view::arr_iter::from_raw(ait.raw_cursor(), 0u);
+    EXPECT_FALSE(ait_zero.has_next());
+    raw_view::arr_iter cur_arr = raw_view::arr_iter::from_raw(ait.raw_cursor(), ait.remaining());
+    EXPECT_EQ(cur_arr.peek().as_uint(), 10u);
+    cur_arr.advance();
+    cur_arr = raw_view::arr_iter::from_raw(cur_arr.raw_cursor(), cur_arr.remaining());
+    EXPECT_EQ(cur_arr.peek().get("b").as_uint(), 20u);
+    cur_arr.advance();
+    EXPECT_EQ(cur_arr.peek().as_uint(), 30u);
+    cur_arr.advance();
+    EXPECT_FALSE(cur_arr.has_next());
+    EXPECT_EQ(cur_arr.raw_cursor(), nullptr);
+}
+
+TEST(RawViewTest, HasDuplicateKeysFastMatchesOutOfLine) {
+    struct Case {
+        std::string json;
+        bool expected_dup;
+    };
+    auto make_obj = [](int n, bool dup_last) {
+        std::string s = "{";
+        for (int i = 0; i < n; ++i) {
+            if (i > 0) s += ',';
+            s += "\"k" + std::to_string(i) + "\":" + std::to_string(i);
+        }
+        if (dup_last) {
+            s += ",\"k0\":999";
+        }
+        s += "}";
+        return s;
+    };
+
+    std::vector<Case> cases = {
+        {"null", false},
+        {"{}", false},
+        {R"({"":1})", false},
+        {R"({"":1,"":2})", true},
+        {R"({"a":1,"b":2})", false},
+        {R"({"a":1,"a":2})", true},
+        {R"({"ab":1,"ac":2})", false},
+        {R"({"ab":1,"ab":2})", true},
+        {R"({"foo":1,"fbo":2,"fco":3})", false},
+        {R"({"foo":1,"fbo":2,"foo":3})", true},
+        {"{\"a\\u0000b\":1,\"a\\u0000c\":2}", false},
+        {"{\"a\\u0000b\":1,\"a\\u0000b\":2}", true},
+    };
+    for (int n = 1; n <= 16; ++n) {
+        cases.push_back({make_obj(n, false), false});
+        cases.push_back({make_obj(n, true), true});
+    }
+    cases.push_back({make_obj(24, false), false});
+    cases.push_back({make_obj(24, true), true});
+
+    // Nested >16-key object containing unique and duplicate inner objects.
+    std::string nested_prefix = "{";
+    for (int i = 0; i < 20; ++i) {
+        nested_prefix += "\"p" + std::to_string(i) + "\":" + std::to_string(i) + ",";
+    }
+    cases.push_back({nested_prefix + R"("inner":{"x":1,"y":2},"after":{"z":3}})", false});
+    cases.push_back({nested_prefix + R"("inner":{"x":1,"x":2},"after":{"z":3}})", true});
+    cases.push_back({nested_prefix + R"("inner":{"x":1},"after":{"z":3,"z":4}})", true});
+    // Sibling after a >16-key object ensures subtree skip lands cleanly.
+    cases.push_back({"[" + make_obj(20, false) + R"(,{"dup":1,"dup":2}])", true});
+    cases.push_back({"[" + make_obj(20, false) + R"(,{"u1":1,"u2":2}])", false});
+
+    // 16 distinct keys sharing identical (length, first, last) to force Bloom/interior checks.
+    std::string same_fl_unique = "{";
+    for (int i = 0; i < 16; ++i) {
+        if (i > 0) same_fl_unique += ',';
+        same_fl_unique += "\"a";
+        same_fl_unique.push_back(static_cast<char>('a' + i));
+        same_fl_unique += "z\":" + std::to_string(i);
+    }
+    cases.push_back({same_fl_unique + "}", false});
+    cases.push_back({same_fl_unique + R"(,"amz":42})", true});
+
+    // Exhaustive len=3..16 edge cases: empty key, embedded NUL, high-bit UTF-8 bytes.
+    cases.push_back({R"({"":0,"a":1,"b":2})", false});
+    cases.push_back({R"({"":0,"a":1,"":2})", true});
+    cases.push_back({"{\"a\\u0000b\":1,\"a\\u0000c\":2,\"a\\u0000d\":3}", false});
+    cases.push_back({"{\"a\\u0000b\":1,\"a\\u0000c\":2,\"a\\u0000b\":3}", true});
+    cases.push_back({R"({"\u00e9a":1,"\u00e9b":2,"\u00e9c":3})", false});
+    cases.push_back({R"({"\u00e9a":1,"\u00e9b":2,"\u00e9a":3})", true});
+
+    // Nested >16-key object inside another >16-key object.
+    cases.push_back({nested_prefix + R"("deep":)" + make_obj(20, false) + "}", false});
+    cases.push_back({nested_prefix + R"("deep":)" + make_obj(20, true) + "}", true});
+
+    for (const auto& tc : cases) {
+        auto res = raw_doc::parse(tc.json);
+        ASSERT_TRUE(res) << tc.json;
+        EXPECT_EQ(res.doc.root().has_duplicate_keys_fast(), tc.expected_dup) << tc.json;
+        EXPECT_EQ(res.doc.root().has_duplicate_keys(), tc.expected_dup) << tc.json;
+        EXPECT_EQ(res.doc.has_duplicate_keys(), tc.expected_dup) << tc.json;
+    }
+}
+
+TEST(RawViewTest, PlainAllocatorPathUnder512Bytes) {
+    // Token-dense < 512 B payload triggers plain_realloc() growth.
+    std::string dense_small = "[";
+    for (int i = 0; i < 200; ++i) {
+        if (i > 0) dense_small += ',';
+        dense_small += '1';
+    }
+    dense_small += ']';
+    const std::string b511 = R"({"p":")" + std::string(503, 'a') + R"("})";
+    const std::string b512 = R"({"p":")" + std::string(504, 'a') + R"("})";
+    ASSERT_EQ(b511.size(), 511u);
+    ASSERT_EQ(b512.size(), 512u);
+
+    const std::string payloads[] = {
+        "null",
+        "{}",
+        R"({"id":"c","delta":{"content":"hi"}})",
+        R"({"id":"bench-chat","object":"chat.completion.chunk","created":1,"model":"bench-model","choices":[{"index":0,"delta":{"content":"benchmark-ok:xxxxxxxxxxxx"},"finish_reason":null}]})",
+        R"({"pad":")" + std::string(450, 'p') + R"("})",
+        dense_small,
+        b511,
+    };
+    for (const bool strict : {false, true}) {
+        raw_parse_options opts;
+        opts.reject_bom = true;
+        opts.strict_memory_bound = strict;
+        for (const auto& s : payloads) {
+            ASSERT_LT(s.size(), 512u);
+            auto res = raw_doc::parse(s, opts);
+            ASSERT_TRUE(res) << "len=" << s.size();
+            EXPECT_FALSE(res.used_native_simd);
+            const std::size_t actual = res.doc.retained_bytes();
+            const std::size_t bound = raw_doc::retained_size_bound(s.size());
+            EXPECT_GT(actual, 0u);
+            EXPECT_LE(actual, bound) << "strict=" << strict << " len=" << s.size();
+
+            void* h = res.doc.release_handle();
+            EXPECT_EQ(raw_doc::retained_bytes_from_handle(h), actual);
+            raw_doc adopted = raw_doc::adopt_handle(h);
+            EXPECT_EQ(adopted.retained_bytes(), actual);
+            void* h2 = adopted.release_handle();
+            raw_doc::destroy_handle(h2);
+        }
+        auto r512 = raw_doc::parse(b512, opts);
+        ASSERT_TRUE(r512);
+        EXPECT_LE(r512.doc.retained_bytes(), raw_doc::retained_size_bound(b512.size()));
+    }
+    // Exhausted iterator next() is a safe no-op returning invalid.
+    raw_view::obj_iter done_obj;
+    EXPECT_FALSE(done_obj.next().value.valid());
+    raw_view::arr_iter done_arr;
+    EXPECT_FALSE(done_arr.next().valid());
 }
 
 }  // namespace
