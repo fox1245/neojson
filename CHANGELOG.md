@@ -4,6 +4,14 @@ All notable compatibility and behavioral changes in `neojson` are documented in 
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
+### Added
+- Pointer-sized immutable read-only API in `<neojson/raw_view.hpp>` (`neojson::raw_doc`, `neojson::raw_view`, `neojson::raw_member`, `neojson::raw_parse_options`, `neojson::raw_parse_result`, `neojson::raw_equal`, `neojson::raw_quote`) with 100% inline value-returning accessors, no `<yyjson.h>` header dependency, BOM rejection (`reject_bom`), duplicate-key inspection (`has_duplicate_keys`), handle release/adopt interop, and opt-in `strict_memory_bound` (`1.5x` max slab reuse matching `raw_doc::retained_size_bound()`).
+
+### Changed
+- Raised native AVX2/NEON SIMD parser dispatch threshold (`kMinLen`) from `32 B` to `512 B` so small ~100–300 B SSE/JSON frames use the lower-overhead `yyjson` reader while `>= 512 B` payloads retain full SIMD throughput.
+
 ## [0.1.0] - 2026-11-24
 
 ### Added

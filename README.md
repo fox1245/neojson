@@ -60,7 +60,7 @@ include(FetchContent)
 FetchContent_Declare(
     neojson
     GIT_REPOSITORY https://github.com/fox1245/neojson.git
-    GIT_TAG        v0.1.0
+    GIT_TAG        v0.2.0
 )
 FetchContent_MakeAvailable(neojson)
 
@@ -78,7 +78,7 @@ cmake --install build
 Then in your downstream `CMakeLists.txt`:
 
 ```cmake
-find_package(neojson 0.1 CONFIG REQUIRED)
+find_package(neojson 0.2 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE neojson::neojson)
 ```
 
@@ -102,6 +102,27 @@ int main() {
     std::cout << ro.dump() << '\n';                    // {"z":1,"a":[10,20]}
 }
 ```
+
+### Zero-Copy Read-Only View (`<neojson/raw_view.hpp>`)
+
+For hot read-once paths (e.g., HTTP/SSE protocol decoders) that do not need a mutable `nlohmann`-compatible DOM, `<neojson/raw_view.hpp>` exposes a pointer-sized (`8 B` on 64-bit) value-returning view directly over the flat parsed node layout with no `yyjson.h` exposure and no `DocArena` materialization:
+
+```cpp
+#include <neojson/raw_view.hpp>
+
+neojson::raw_parse_options opts{};
+opts.max_depth = 128;
+opts.reject_bom = true;
+opts.strict_memory_bound = true;  // caps slab reuse at 1.5x for retained_size_bound()
+
+auto parsed = neojson::raw_doc::parse(json_bytes, opts);
+if (parsed && !parsed.doc.has_duplicate_keys()) {
+    neojson::raw_view root = parsed.doc.root();
+    std::string_view id = root.get("id").as_string();
+}
+```
+
+Native AVX2/NEON SIMD parsing uses a hybrid cutoff (`kMinLen = 512 B`) so small SSE frames stay on the low-overhead `yyjson` reader while larger payloads use the native SIMD parser.
 
 ## Examples
 

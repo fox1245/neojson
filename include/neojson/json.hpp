@@ -2,9 +2,9 @@
 #define NEOJSON_JSON_HPP_
 
 #define NEOJSON_VERSION_MAJOR 0
-#define NEOJSON_VERSION_MINOR 1
+#define NEOJSON_VERSION_MINOR 2
 #define NEOJSON_VERSION_PATCH 0
-#define NEOJSON_VERSION_STRING "0.1.0"
+#define NEOJSON_VERSION_STRING "0.2.0"
 
 #include <algorithm>
 #include <array>

@@ -1015,7 +1015,9 @@ inline std::size_t large_buf_cap(const void* ptr) noexcept {
     return hdr->cap;
 }
 
-void* large_malloc_impl(const std::size_t size, const bool ephemeral) noexcept {
+enum class LargeAllocMode : std::uint8_t { Bounded = 0u, Ephemeral = 1u, Tight = 2u };
+
+void* large_malloc_impl(const std::size_t size, const LargeAllocMode mode) noexcept {
     if (size > (std::numeric_limits<std::size_t>::max)() - sizeof(LargeBufHeader)) {
         return nullptr;
     }
@@ -1024,9 +1026,15 @@ void* large_malloc_impl(const std::size_t size, const bool ephemeral) noexcept {
         ThreadLargeCache& cache = t_large_cache;
         std::size_t best_idx = kLargeCacheMaxSlots;
         std::size_t best_cap = 0u;
+        const bool ephemeral = (mode == LargeAllocMode::Ephemeral);
+        const std::size_t mx = (std::numeric_limits<std::size_t>::max)();
+        const std::size_t max_slack =
+            (mode == LargeAllocMode::Tight)
+                ? (req >> 1u)
+                : ((req > mx - 65536u) ? mx : (req + 65536u));
         for (std::size_t i = 0u; i < cache.count; ++i) {
             const std::size_t c = cache.slots[i].cap;
-            if (c >= req && (ephemeral || (c - req) <= (req + 65536u))) {
+            if (c >= req && (ephemeral || (c - req) <= max_slack)) {
                 if (best_idx == kLargeCacheMaxSlots ||
                     (ephemeral ? (c > best_cap) : (c < best_cap))) {
                     best_idx = i;
@@ -1103,9 +1111,9 @@ void large_free(void* /*ctx*/, void* ptr) noexcept {
 }
 
 void* large_realloc_impl(void* ptr, const std::size_t old_size, const std::size_t new_size,
-                         const bool ephemeral) noexcept {
+                         const LargeAllocMode mode) noexcept {
     if (ptr == nullptr) {
-        return large_malloc_impl(new_size, ephemeral);
+        return large_malloc_impl(new_size, mode);
     }
     if (new_size == 0u) {
         large_free(nullptr, ptr);
@@ -1121,7 +1129,7 @@ void* large_realloc_impl(void* ptr, const std::size_t old_size, const std::size_
 #endif
         return ptr;
     }
-    void* np = large_malloc_impl(new_size, ephemeral);
+    void* np = large_malloc_impl(new_size, mode);
     if (np == nullptr) {
         return nullptr;
     }
@@ -1134,16 +1142,25 @@ void* large_realloc_impl(void* ptr, const std::size_t old_size, const std::size_
 }
 
 void* large_malloc_bounded(void* /*ctx*/, const std::size_t size) noexcept {
-    return large_malloc_impl(size, false);
+    return large_malloc_impl(size, LargeAllocMode::Bounded);
 }
 
 void* large_realloc_bounded(void* /*ctx*/, void* ptr, const std::size_t old_size,
                             const std::size_t new_size) noexcept {
-    return large_realloc_impl(ptr, old_size, new_size, false);
+    return large_realloc_impl(ptr, old_size, new_size, LargeAllocMode::Bounded);
+}
+
+void* large_malloc_tight(void* /*ctx*/, const std::size_t size) noexcept {
+    return large_malloc_impl(size, LargeAllocMode::Tight);
+}
+
+void* large_realloc_tight(void* /*ctx*/, void* ptr, const std::size_t old_size,
+                          const std::size_t new_size) noexcept {
+    return large_realloc_impl(ptr, old_size, new_size, LargeAllocMode::Tight);
 }
 
 void* large_alloc_full_cap(const std::size_t min_cap, std::size_t& actual_cap) noexcept {
-    void* p = large_malloc_impl(min_cap, true);
+    void* p = large_malloc_impl(min_cap, LargeAllocMode::Ephemeral);
     if (p == nullptr) {
         return nullptr;
     }
@@ -1158,7 +1175,7 @@ void* large_alloc_full_cap(const std::size_t min_cap, std::size_t& actual_cap) n
 
 void* large_realloc_full_cap(void* old_ptr, const std::size_t old_size,
                              const std::size_t min_cap, std::size_t& actual_cap) noexcept {
-    void* p = large_realloc_impl(old_ptr, old_size, min_cap, true);
+    void* p = large_realloc_impl(old_ptr, old_size, min_cap, LargeAllocMode::Ephemeral);
     if (p == nullptr) {
         return nullptr;
     }
@@ -1171,6 +1188,11 @@ void* large_realloc_full_cap(void* old_ptr, const std::size_t old_size,
 
 const yyjson_alc& yyjson_parse_alc() noexcept {
     static const yyjson_alc alc{&large_malloc_bounded, &large_realloc_bounded, &large_free, nullptr};
+    return alc;
+}
+
+const yyjson_alc& yyjson_parse_alc_tight() noexcept {
+    static const yyjson_alc alc{&large_malloc_tight, &large_realloc_tight, &large_free, nullptr};
     return alc;
 }
 
@@ -11374,6 +11396,7 @@ struct ParseRunCtx {
     std::size_t ctn_len;
     std::size_t depth_rem;
     IndentSlot indent_by_depth[16]{};
+    bool tight_alloc = false;
 };
 
 NEOJSON_NOINLINE bool grow_parse_vals_ptr(ParseRunCtx* const st, const std::size_t kHdrVals,
@@ -11389,7 +11412,8 @@ NEOJSON_NOINLINE bool grow_parse_vals_ptr(ParseRunCtx* const st, const std::size
     const std::size_t ctn_ofs_bytes = static_cast<std::size_t>(
         reinterpret_cast<const char*>(st->ctn) - reinterpret_cast<const char*>(st->val_hdr));
     auto* next_hdr = static_cast<yyjson_val*>(
-        large_realloc_bounded(nullptr, st->val_hdr, old_bytes, new_bytes));
+        st->tight_alloc ? large_realloc_tight(nullptr, st->val_hdr, old_bytes, new_bytes)
+                        : large_realloc_bounded(nullptr, st->val_hdr, old_bytes, new_bytes));
     if (NEOJSON_UNLIKELY(next_hdr == nullptr)) {
         return false;
     }
@@ -12098,7 +12122,7 @@ NEOJSON_ALWAYS_INLINE __attribute__((target("avx2"))) bool utf8_chunk_valid_avx2
 struct Avx2ParserOps {
     using Mask = std::uint32_t;
     static constexpr std::size_t kVecBytes = 32u;
-    static constexpr std::size_t kMinLen = 32u;
+    static constexpr std::size_t kMinLen = 512u;
 
     static NEOJSON_ALWAYS_INLINE unsigned first_bit(const Mask m) noexcept {
         return static_cast<unsigned>(__builtin_ctz(m));
@@ -12847,7 +12871,7 @@ NEOJSON_ALWAYS_INLINE bool utf8_chunk_valid_neon(const uint8x16_t curr) noexcept
 struct NeonParserOps {
     using Mask = std::uint64_t;
     static constexpr std::size_t kVecBytes = 16u;
-    static constexpr std::size_t kMinLen = 32u;
+    static constexpr std::size_t kMinLen = 512u;
 
     static NEOJSON_ALWAYS_INLINE unsigned first_bit(const Mask m) noexcept {
         return static_cast<unsigned>(__builtin_ctzll(m)) >> 2u;
@@ -13752,11 +13776,15 @@ NEOJSON_NOINLINE NEOJSON_PARSER_TARGET yyjson_doc* parse_native_simd_impl(
         (sizeof(yyjson_doc) + sizeof(yyjson_val) - 1u) / sizeof(yyjson_val);
     const std::size_t init_cap = (len / 8u) + 64u;
     auto* const val_hdr_init = static_cast<yyjson_val*>(
-        large_malloc_bounded(nullptr, (kHdrVals + init_cap) * sizeof(yyjson_val)));
+        ctx->tight_alloc
+            ? large_malloc_tight(nullptr, (kHdrVals + init_cap) * sizeof(yyjson_val))
+            : large_malloc_bounded(nullptr, (kHdrVals + init_cap) * sizeof(yyjson_val)));
     if (NEOJSON_UNLIKELY(val_hdr_init == nullptr)) {
         return nullptr;
     }
-    char* const str_pool_init = static_cast<char*>(large_malloc_bounded(nullptr, len + 64u));
+    char* const str_pool_init = static_cast<char*>(
+        ctx->tight_alloc ? large_malloc_tight(nullptr, len + 64u)
+                         : large_malloc_bounded(nullptr, len + 64u));
     if (NEOJSON_UNLIKELY(str_pool_init == nullptr)) {
         large_free(nullptr, val_hdr_init);
         return nullptr;
@@ -14428,7 +14456,7 @@ doc_end: {
     auto* const doc = reinterpret_cast<yyjson_doc*>(val_hdr);
     yyjson_val* const root = val_hdr + kHdrVals;
     doc->root = root;
-    doc->alc = yyjson_parse_alc();
+    doc->alc = ctx->tight_alloc ? yyjson_parse_alc_tight() : yyjson_parse_alc();
     doc->dat_read = len;
     doc->val_read = static_cast<std::size_t>(val - root);
     doc->str_pool = ctx->str_pool;
@@ -14444,11 +14472,13 @@ fail:
 #endif // NEOJSON_NATIVE_PARSER
 
 inline yyjson_doc* try_parse_native_simd_doc(const std::string_view s,
-                                             const std::size_t max_depth) {
+                                             const std::size_t max_depth,
+                                             const bool tight_alloc = false) {
 #if NEOJSON_NATIVE_PARSER && NEOJSON_X86_SIMD
     if (NEOJSON_LIKELY(has_avx2() && s.size() >= Avx2ParserOps::kMinLen && max_depth > 0u &&
                        static_cast<unsigned char>(s[0]) != 0xEFu)) {
         ParseRunCtx ctx{};
+        ctx.tight_alloc = tight_alloc;
         return parse_native_simd_impl<Avx2ParserOps>(s.data(), s.size(), max_depth, &ctx);
     }
 #elif (NEOJSON_NATIVE_PARSER && NEOJSON_ARM_NEON && defined(__aarch64__) && \
@@ -14456,11 +14486,13 @@ inline yyjson_doc* try_parse_native_simd_doc(const std::string_view s,
     if (NEOJSON_LIKELY(s.size() >= NeonParserOps::kMinLen && max_depth > 0u &&
                        static_cast<unsigned char>(s[0]) != 0xEFu)) {
         ParseRunCtx ctx{};
+        ctx.tight_alloc = tight_alloc;
         return parse_native_simd_impl<NeonParserOps>(s.data(), s.size(), max_depth, &ctx);
     }
 #else
     (void)s;
     (void)max_depth;
+    (void)tight_alloc;
 #endif
     return nullptr;
 }
@@ -14732,3 +14764,399 @@ void trim_thread_caches() noexcept {
 }
 
 } // namespace neojson
+
+#include <neojson/raw_view.hpp>
+
+namespace neojson {
+
+static_assert(detail::raw_tag::node_size == sizeof(yyjson_val), "raw node size mismatch");
+static_assert(detail::raw_tag::tag_offset == offsetof(yyjson_val, tag), "raw tag offset mismatch");
+static_assert(detail::raw_tag::uni_offset == offsetof(yyjson_val, uni), "raw uni offset mismatch");
+static_assert(detail::raw_tag::type_mask == YYJSON_TYPE_MASK);
+static_assert(detail::raw_tag::tag_mask == YYJSON_TAG_MASK);
+static_assert(detail::raw_tag::tag_bits == YYJSON_TAG_BIT);
+static_assert(detail::raw_tag::type_null == YYJSON_TYPE_NULL);
+static_assert(detail::raw_tag::type_bool == YYJSON_TYPE_BOOL);
+static_assert(detail::raw_tag::type_num == YYJSON_TYPE_NUM);
+static_assert(detail::raw_tag::type_str == YYJSON_TYPE_STR);
+static_assert(detail::raw_tag::type_arr == YYJSON_TYPE_ARR);
+static_assert(detail::raw_tag::type_obj == YYJSON_TYPE_OBJ);
+static_assert(detail::raw_tag::sub_true == YYJSON_SUBTYPE_TRUE);
+static_assert(detail::raw_tag::sub_uint == YYJSON_SUBTYPE_UINT);
+static_assert(detail::raw_tag::sub_sint == YYJSON_SUBTYPE_SINT);
+static_assert(detail::raw_tag::sub_real == YYJSON_SUBTYPE_REAL);
+
+namespace {
+
+inline std::size_t raw_saturating_add(const std::size_t a, const std::size_t b) noexcept {
+    const std::size_t mx = (std::numeric_limits<std::size_t>::max)();
+    return a > mx - b ? mx : a + b;
+}
+
+inline std::size_t raw_saturating_mul(const std::size_t a, const std::size_t b) noexcept {
+    const std::size_t mx = (std::numeric_limits<std::size_t>::max)();
+    return (a != 0u && b > mx / a) ? mx : a * b;
+}
+
+inline std::size_t raw_tight_cap_bound(const std::size_t req) noexcept {
+    return raw_saturating_add(req, req >> 1u);
+}
+
+inline std::size_t raw_simd_min_len() noexcept {
+#if NEOJSON_NATIVE_PARSER && NEOJSON_X86_SIMD
+    return detail::Avx2ParserOps::kMinLen;
+#elif (NEOJSON_NATIVE_PARSER && NEOJSON_ARM_NEON && defined(__aarch64__) && \
+       defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    return detail::NeonParserOps::kMinLen;
+#else
+    return (std::numeric_limits<std::size_t>::max)();
+#endif
+}
+
+inline const yyjson_val* raw_as_yy(const void* p) noexcept {
+    return static_cast<const yyjson_val*>(p);
+}
+
+bool raw_num_equal(const raw_view a, const raw_view b) noexcept {
+    if (a.is_uint()) {
+        if (b.is_uint()) {
+            return a.as_uint() == b.as_uint();
+        }
+        if (b.is_sint()) {
+            const std::int64_t bi = b.as_int();
+            return bi >= 0 && a.as_uint() == static_cast<std::uint64_t>(bi);
+        }
+        if (b.is_real()) {
+            const double bd = b.as_double();
+            return std::isfinite(bd) && bd >= 0.0 && std::trunc(bd) == bd &&
+                   bd < 18446744073709551616.0 &&
+                   static_cast<std::uint64_t>(bd) == a.as_uint();
+        }
+        return false;
+    }
+    if (a.is_sint()) {
+        if (b.is_sint()) {
+            return a.as_int() == b.as_int();
+        }
+        if (b.is_uint()) {
+            const std::int64_t ai = a.as_int();
+            return ai >= 0 && static_cast<std::uint64_t>(ai) == b.as_uint();
+        }
+        if (b.is_real()) {
+            const double bd = b.as_double();
+            return std::isfinite(bd) && std::trunc(bd) == bd &&
+                   bd >= -9223372036854775808.0 && bd < 9223372036854775808.0 &&
+                   static_cast<std::int64_t>(bd) == a.as_int();
+        }
+        return false;
+    }
+    if (a.is_real()) {
+        if (b.is_real()) {
+            return a.as_double() == b.as_double();
+        }
+        if (b.is_uint() || b.is_sint()) {
+            return raw_num_equal(b, a);
+        }
+        return false;
+    }
+    return false;
+}
+
+bool raw_scalar_equal(const raw_view a, const raw_view b) noexcept {
+    if (a.is_number() && b.is_number()) {
+        return raw_num_equal(a, b);
+    }
+    return yyjson_equals(const_cast<yyjson_val*>(raw_as_yy(a.raw_ptr())),
+                         const_cast<yyjson_val*>(raw_as_yy(b.raw_ptr())));
+}
+
+std::string raw_serialize(const yyjson_val* value) {
+    if (value == nullptr) {
+        return {};
+    }
+    std::size_t length = 0u;
+    yyjson_write_err error{};
+    std::unique_ptr<char, decltype(&std::free)> text(
+        yyjson_val_write_opts(const_cast<yyjson_val*>(value), 0, nullptr, &length, &error),
+        &std::free);
+    if (!text) {
+        if (error.code == YYJSON_WRITE_ERROR_MEMORY_ALLOCATION) {
+            throw std::bad_alloc();
+        }
+        return {};
+    }
+    return std::string(text.get(), length);
+}
+
+bool raw_check_object_unique(yyjson_val* obj) {
+    const std::size_t len = unsafe_yyjson_get_len(obj);
+    if (len <= 1u) {
+        return true;
+    }
+    yyjson_obj_iter iter = yyjson_obj_iter_with(obj);
+    if (len <= 16u) {
+        std::string_view seen[16];
+        std::size_t count = 0u;
+        while (yyjson_val* key = yyjson_obj_iter_next(&iter)) {
+            const char* kptr = unsafe_yyjson_get_str(key);
+            const std::size_t klen = unsafe_yyjson_get_len(key);
+            for (std::size_t i = 0u; i < count; ++i) {
+                if (seen[i].size() == klen &&
+                    (klen == 0u || std::memcmp(seen[i].data(), kptr, klen) == 0)) {
+                    return false;
+                }
+            }
+            seen[count++] = {kptr, klen};
+        }
+        return true;
+    }
+    std::unordered_set<std::string_view> keys;
+    keys.reserve(len);
+    while (yyjson_val* key = yyjson_obj_iter_next(&iter)) {
+        if (!keys.emplace(unsafe_yyjson_get_str(key), unsafe_yyjson_get_len(key)).second) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool raw_has_duplicate_flat(const yyjson_val* root) {
+    if (root == nullptr || !yyjson_is_ctn(const_cast<yyjson_val*>(root))) {
+        return false;
+    }
+    yyjson_val* cur = const_cast<yyjson_val*>(root);
+    yyjson_val* const end = unsafe_yyjson_get_next(cur);
+    for (; cur < end; ++cur) {
+        if (unsafe_yyjson_is_obj(cur) && !raw_check_object_unique(cur)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+std::string raw_view::dump() const {
+    return raw_serialize(raw_as_yy(ptr_));
+}
+
+bool raw_view::has_duplicate_keys() const {
+    return raw_has_duplicate_flat(raw_as_yy(ptr_));
+}
+
+bool raw_equal(raw_view lhs, raw_view rhs) {
+    if (!lhs.valid() || !rhs.valid()) {
+        return false;
+    }
+    if (!lhs.is_object() && !lhs.is_array()) {
+        if (rhs.is_object() || rhs.is_array()) {
+            return false;
+        }
+        return raw_scalar_equal(lhs, rhs);
+    }
+    std::vector<std::pair<raw_view, raw_view>> pending;
+    pending.emplace_back(lhs, rhs);
+    while (!pending.empty()) {
+        const auto cur = pending.back();
+        pending.pop_back();
+        const raw_view a = cur.first;
+        const raw_view b = cur.second;
+        if (!a.valid() || !b.valid()) {
+            return false;
+        }
+        if (a.is_object()) {
+            const std::size_t n = a.size();
+            if (!b.is_object() || n != b.size()) {
+                return false;
+            }
+            if (n <= 16u) {
+                std::string_view seen_a[16];
+                std::size_t cnt_a = 0u;
+                for (auto it = a.members(); it.has_next();) {
+                    const raw_member m = it.next();
+                    for (std::size_t i = 0u; i < cnt_a; ++i) {
+                        if (seen_a[i] == m.key) {
+                            return false;
+                        }
+                    }
+                    seen_a[cnt_a++] = m.key;
+                    const raw_view other = b.get(m.key);
+                    if (!other.valid()) {
+                        return false;
+                    }
+                    pending.emplace_back(m.value, other);
+                }
+                if (!raw_check_object_unique(const_cast<yyjson_val*>(raw_as_yy(b.raw_ptr())))) {
+                    return false;
+                }
+            } else {
+                std::unordered_map<std::string_view, raw_view> map_b;
+                map_b.reserve(n);
+                for (auto it = b.members(); it.has_next();) {
+                    const raw_member m = it.next();
+                    if (!map_b.emplace(m.key, m.value).second) {
+                        return false;
+                    }
+                }
+                std::unordered_set<std::string_view> seen_a;
+                seen_a.reserve(n);
+                for (auto it = a.members(); it.has_next();) {
+                    const raw_member m = it.next();
+                    if (!seen_a.insert(m.key).second) {
+                        return false;
+                    }
+                    const auto found = map_b.find(m.key);
+                    if (found == map_b.end()) {
+                        return false;
+                    }
+                    pending.emplace_back(m.value, found->second);
+                }
+            }
+        } else if (a.is_array()) {
+            if (!b.is_array() || a.size() != b.size()) {
+                return false;
+            }
+            auto other_it = b.elements();
+            for (auto it = a.elements(); it.has_next();) {
+                pending.emplace_back(it.next(), other_it.next());
+            }
+        } else if (b.is_object() || b.is_array() || !raw_scalar_equal(a, b)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool raw_quote(std::string_view input, std::string& out) {
+    yyjson_val value{};
+    yyjson_set_strn(&value, input.empty() ? "" : input.data(), input.size());
+    std::size_t length = 0u;
+    yyjson_write_err error{};
+    std::unique_ptr<char, decltype(&std::free)> text(
+        yyjson_val_write_opts(&value, 0, nullptr, &length, &error), &std::free);
+    if (!text) {
+        out.clear();
+        if (error.code == YYJSON_WRITE_ERROR_MEMORY_ALLOCATION) {
+            throw std::bad_alloc();
+        }
+        return false;
+    }
+    out.assign(text.get(), length);
+    return true;
+}
+
+raw_parse_result raw_doc::parse(std::string_view input,
+                                const raw_parse_options& options) noexcept {
+    raw_parse_result res;
+    if (input.empty()) {
+        res.code = raw_parse_code::syntax;
+        return res;
+    }
+    if (options.reject_bom && input.size() >= 3u &&
+        static_cast<unsigned char>(input[0]) == 0xEFu &&
+        static_cast<unsigned char>(input[1]) == 0xBBu &&
+        static_cast<unsigned char>(input[2]) == 0xBFu) {
+        res.code = raw_parse_code::syntax;
+        return res;
+    }
+    yyjson_doc* d = detail::try_parse_native_simd_doc(
+        input, options.max_depth, options.strict_memory_bound);
+    if (d != nullptr) {
+        res.doc = raw_doc::adopt_handle(d);
+        res.code = raw_parse_code::ok;
+        res.used_native_simd = true;
+        return res;
+    }
+    const yyjson_read_flag flg = options.reject_bom ? YYJSON_READ_NOFLAG : YYJSON_READ_ALLOW_BOM;
+    const yyjson_alc& alc =
+        options.strict_memory_bound ? detail::yyjson_parse_alc_tight() : detail::yyjson_parse_alc();
+    yyjson_read_err err{};
+    d = yyjson_read_opts_max_depth(
+        const_cast<char*>(input.data()), input.size(), flg, &alc, options.max_depth, &err);
+    if (d == nullptr) {
+        if (err.code == YYJSON_READ_ERROR_MEMORY_ALLOCATION) {
+            res.code = raw_parse_code::memory_allocation;
+        } else if (err.code == YYJSON_READ_ERROR_DEPTH) {
+            res.code = raw_parse_code::depth_exceeded;
+        } else {
+            res.code = raw_parse_code::syntax;
+        }
+        return res;
+    }
+    if (options.max_depth == 0u && yyjson_is_ctn(yyjson_doc_get_root(d))) {
+        yyjson_doc_free(d);
+        res.code = raw_parse_code::depth_exceeded;
+        return res;
+    }
+    res.doc = raw_doc::adopt_handle(d);
+    res.code = raw_parse_code::ok;
+    res.used_native_simd = false;
+    return res;
+}
+
+std::size_t raw_doc::val_count() const noexcept {
+    return doc_ != nullptr ? yyjson_doc_get_val_count(static_cast<yyjson_doc*>(doc_)) : 0u;
+}
+
+raw_view raw_doc::root_from_handle(const void* handle) noexcept {
+    if (handle == nullptr) {
+        return {};
+    }
+    const yyjson_val* r = yyjson_doc_get_root(static_cast<const yyjson_doc*>(handle));
+    return raw_view::from_raw_ptr(r);
+}
+
+std::size_t raw_doc::retained_bytes_from_handle(const void* handle) noexcept {
+    if (handle == nullptr) {
+        return 0u;
+    }
+    const auto* doc = static_cast<const yyjson_doc*>(handle);
+    if (doc->alc.free != detail::large_free) {
+        return (std::numeric_limits<std::size_t>::max)();
+    }
+    const std::size_t hdr_size = sizeof(detail::LargeBufHeader);
+    const std::size_t values = raw_saturating_add(detail::large_buf_cap(doc), hdr_size);
+    const std::size_t strings =
+        doc->str_pool != nullptr
+            ? raw_saturating_add(detail::large_buf_cap(doc->str_pool), hdr_size)
+            : 0u;
+    return raw_saturating_add(raw_saturating_add(values, strings), sizeof(raw_doc));
+}
+
+void raw_doc::destroy_handle(void* handle) noexcept {
+    if (handle != nullptr) {
+        yyjson_doc_free(static_cast<yyjson_doc*>(handle));
+    }
+}
+
+std::size_t raw_doc::retained_size_bound(const std::size_t source_bytes) noexcept {
+    const std::size_t mx = (std::numeric_limits<std::size_t>::max)();
+    const std::size_t metadata =
+        raw_saturating_add(raw_saturating_mul(2u, sizeof(detail::LargeBufHeader)), sizeof(raw_doc));
+    const std::size_t yy_raw = yyjson_read_max_memory_usage(source_bytes, 0);
+    if (yy_raw == 0u) {
+        return mx;
+    }
+    std::size_t total = raw_tight_cap_bound(yy_raw);
+    if (source_bytes >= raw_simd_min_len()) {
+        static constexpr std::size_t kHdrVals =
+            (sizeof(yyjson_doc) + sizeof(yyjson_val) - 1u) / sizeof(yyjson_val);
+        const std::size_t max_vals = raw_saturating_add(source_bytes / 2u, 2u);
+        const std::size_t init_cap = raw_saturating_add(source_bytes / 8u, 64u);
+        const std::size_t pre_grow = raw_saturating_add(max_vals, 16u);
+        const std::size_t grown_cap =
+            raw_saturating_add(raw_saturating_add(pre_grow, pre_grow >> 1u), 8u);
+        const std::size_t max_val_cap = init_cap > grown_cap ? init_cap : grown_cap;
+        const std::size_t val_req =
+            raw_saturating_mul(raw_saturating_add(kHdrVals, max_val_cap), sizeof(yyjson_val));
+        const std::size_t str_req = raw_saturating_add(source_bytes, 64u);
+        const std::size_t simd_total =
+            raw_saturating_add(raw_tight_cap_bound(val_req), raw_tight_cap_bound(str_req));
+        if (simd_total > total) {
+            total = simd_total;
+        }
+    }
+    return raw_saturating_add(total, metadata);
+}
+
+}  // namespace neojson
